@@ -108,6 +108,12 @@ ignore = [
     "I001",     # ignore unsorted imports
 ]
 
+"tests/**" = [
+    "S101",     # assert is how pytest checks results
+    "S603",     # subprocess call - the tests run fixed commands
+    "S607",     # partial executable path - bash is looked up on PATH
+]
+
 [lint.pydocstyle]
 convention = "pep257"
 

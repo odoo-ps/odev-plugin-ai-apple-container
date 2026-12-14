@@ -1,0 +1,317 @@
+import os
+import socket
+import socketserver
+import stat
+import subprocess
+import threading
+import types
+from pathlib import Path
+
+import pytest
+
+
+SECRETS_MODE = 0o600
+
+
+def _spec(**kwargs: object) -> types.SimpleNamespace:
+    defaults = {"final_binds": [], "primary_dirs": [], "agent_dirs": [], "odoo_filestore": None}
+    return types.SimpleNamespace(**{**defaults, **kwargs})
+
+
+def _bash(script: str) -> str:
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True).stdout
+
+
+@pytest.mark.parametrize("value", ["plain", "it's", "a b", '$HOME `id` "x"', "", "multi\nline", "\\"])
+def test_shell_quote_roundtrip(apple_container, value):
+    assert _bash(f"printf %s {apple_container._shell_quote(value)}") == value
+
+
+def test_secrets_file_is_private_and_sourceable(apple_container, sandbox, tmp_path):
+    secrets = [("API_KEY", "se'cr et$1"), ("OTHER", "x")]
+    env_file = sandbox._write_secrets(tmp_path, secrets)
+
+    assert stat.S_IMODE(env_file.stat().st_mode) == SECRETS_MODE
+    assert _bash(f'. {env_file}; printf %s "$API_KEY|$OTHER"') == "se'cr et$1|x"
+    assert sandbox._write_secrets(tmp_path, []) is None
+
+
+def test_secrets_file_never_readable_by_others(apple_container, sandbox, tmp_path, monkeypatch):
+    modes = []
+    real_open = os.open
+
+    def spy(path, flags, mode=0o777):
+        modes.append(mode)
+        return real_open(path, flags, mode)
+
+    monkeypatch.setattr(os, "open", spy)
+    sandbox._write_secrets(tmp_path, [("K", "v")])
+    assert modes == [SECRETS_MODE]
+
+
+def _odoo_root(path: Path, major: int, requirements: str = "lxml\n") -> Path:
+    (path / "odoo").mkdir(parents=True)
+    (path / "odoo" / "release.py").write_text(f"version_info = ({major}, 0, 0, FINAL, 0)\n")
+    (path / "requirements.txt").write_text(requirements)
+    return path
+
+
+@pytest.mark.parametrize(("major", "python"), [(15, "3.10"), (16, "3.10"), (17, "3.12"), (19, "3.12")])
+def test_python_version_follows_odoo_version(sandbox, tmp_path, major, python):
+    root = _odoo_root(tmp_path / "odoo", major)
+    spec = _spec(final_binds=[(root, Path("/workspace/odoo"), True, False)])
+
+    version, req_files = sandbox._detect_python_and_requirements(spec)
+
+    assert version == python
+    assert req_files == [Path("/workspace/odoo/requirements.txt")]
+
+
+def test_venv_key_depends_on_python_and_requirements(sandbox, tmp_path):
+    root = _odoo_root(tmp_path / "odoo", 17)
+    spec = _spec(final_binds=[(root, Path("/w/odoo"), True, False)])
+
+    key = sandbox._compute_venv_key(spec, "3.12")
+    assert key == sandbox._compute_venv_key(spec, "3.12")
+    assert key != sandbox._compute_venv_key(spec, "3.10")
+    (root / "requirements.txt").write_text("lxml\npsycopg2\n")
+    assert key != sandbox._compute_venv_key(spec, "3.12")
+
+
+def test_odev_cli_repo_is_excluded(sandbox, tmp_path):
+    cli = tmp_path / "odev"
+    (cli / "odev").mkdir(parents=True)
+    (cli / "main.py").write_text("")
+    (cli / "odev" / "__init__.py").write_text("")
+    (cli / "requirements.txt").write_text("jinja2>=3.1.5\n")
+    spec = _spec(final_binds=[(cli, Path("/w/odev"), True, True)], primary_dirs=[cli])
+
+    assert sandbox._get_target_roots(spec) == []
+
+
+def test_launcher_is_valid_bash_and_marks_ready_venv(apple_container, sandbox, tmp_path):
+    launcher = sandbox._write_launcher(
+        tmp_path, tmp_path / "secrets.env", [], {"A": "it's", "PATH": "/mac"}, "/workspace", "3.12", "py3.12-abc", []
+    )
+    text = launcher.read_text()
+
+    subprocess.run(["bash", "-n", str(launcher)], check=True)
+    assert ".odev-ready" in text
+    assert text.index("touch") < text.index("secrets.env")
+    assert "export PATH='/mac'" not in text
+    assert "export A='it'\\''s'" in text
+
+
+def test_bridge_relays_to_unix_socket(apple_container, tmp_path):
+    proxy = tmp_path / "proxy"
+    proxy.mkdir()
+    path = proxy / ".s.PGSQL.5432"
+
+    class Echo(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.sendall(self.request.recv(1024).upper())
+
+    unix_server = socketserver.UnixStreamServer(str(path), Echo)
+    threading.Thread(target=unix_server.serve_forever, daemon=True).start()
+    bridge = apple_container._UnixSocketTCPBridge(proxy, host="127.0.0.1")
+    try:
+        host, port = bridge.start()
+        with socket.create_connection((host, port), timeout=5) as client:
+            client.sendall(b"hello")
+            assert client.recv(1024) == b"HELLO"
+    finally:
+        bridge.stop()
+        unix_server.shutdown()
+        unix_server.server_close()
+
+
+def test_bridge_never_falls_back_to_a_wider_address(apple_container, tmp_path):
+    bridge = apple_container._UnixSocketTCPBridge(tmp_path, host="192.0.2.1")  # TEST-NET-1, not ours
+    with pytest.raises(RuntimeError, match=r"192\.0\.2\.1"):
+        bridge.start()
+
+
+def test_volumes_skip_home_even_through_a_symlink(sandbox, tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    link = tmp_path / "link-to-home"
+    link.symlink_to(home)
+    work = tmp_path / "work"
+    work.mkdir()
+    spec = _spec(
+        sandbox_tmp=tmp_path / "tmp",
+        playground=tmp_path / "pg",
+        final_binds=[(link, link, True, False), (work, work, False, False)],
+    )
+    spec.sandbox_tmp.mkdir()
+    spec.playground.mkdir()
+
+    mounted = " ".join(sandbox._collect_volume_args(spec, home.resolve()))
+
+    assert str(home) + ":" not in mounted.replace(f"{home}/.cache", "")
+    assert f"{work}:{work}" in mounted
+
+
+def test_conflicting_mounts_keep_first_source(sandbox, tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    target = Path("/workspace/x")
+    spec = _spec(
+        sandbox_tmp=tmp_path / "t",
+        playground=tmp_path / "p",
+        final_binds=[(a, target, True, False), (b, target, False, False)],
+    )
+    spec.sandbox_tmp.mkdir()
+    spec.playground.mkdir()
+
+    args = sandbox._collect_volume_args(spec, tmp_path / "home")
+
+    assert f"{a}:/workspace/x:ro" in args
+    assert not any(str(b) in arg for arg in args)
+
+
+@pytest.mark.parametrize(
+    ("status", "starts"),
+    [("apiserver is running", False), ("apiserver is not running", True)],
+)
+def test_stopped_apiserver_is_started(apple_container, monkeypatch, status, starts):
+    calls = []
+
+    def fake_run(_bin, *args, timeout):
+        calls.append(args[:2])
+        return subprocess.CompletedProcess(
+            args, 0, stdout=status if args[0] == "system" and args[1] == "status" else "", stderr=""
+        )
+
+    monkeypatch.setattr(apple_container, "_find_container_bin", lambda: "/bin/container")
+    monkeypatch.setattr(apple_container, "_run_container", fake_run)
+
+    supported, _ = apple_container._check_container_support()
+
+    assert supported
+    assert (("system", "start") in calls) is starts
+
+
+class _Run:
+    """Record `container` calls and answer `image inspect` as missing until a build ran."""
+
+    def __init__(self, build_returncode=0):
+        self.calls = []
+        self.built = False
+        self.build_returncode = build_returncode
+
+    def inspect(self, _bin, *args, timeout):
+        self.calls.append(args[:2])
+        return subprocess.CompletedProcess(args, 0 if self.built else 1, stdout="", stderr="")
+
+    def build(self, args, **_):
+        self.calls.append(tuple(args[1:2]))
+        self.built = self.build_returncode == 0
+        return subprocess.CompletedProcess(args, self.build_returncode)
+
+
+@pytest.fixture
+def missing_image(apple_container, monkeypatch):
+    run = _Run()
+    monkeypatch.setattr(apple_container, "_run_container", run.inspect)
+    monkeypatch.setattr(subprocess, "run", run.build)
+    monkeypatch.setattr(apple_container, "_ensure_apiserver", lambda _bin: None)
+    monkeypatch.setattr(apple_container, "_find_container_bin", lambda: "/bin/container")
+    monkeypatch.setattr(apple_container, "_image_build_refused", False)
+    monkeypatch.setattr(apple_container.sys.stdin, "isatty", lambda: True)
+    return run
+
+
+def _answer(apple_container, monkeypatch, *, answer):
+    asked = []
+    monkeypatch.setattr(apple_container.console, "confirm", lambda *a, **k: asked.append(a) or answer, raising=False)
+    return asked
+
+
+def test_missing_image_is_built_when_the_user_agrees(apple_container, missing_image, monkeypatch):
+    _answer(apple_container, monkeypatch, answer=True)
+
+    supported, _ = apple_container._check_container_support()
+
+    assert supported
+    assert ("build",) in missing_image.calls
+
+
+def test_refusal_is_remembered_and_the_build_command_shown(apple_container, missing_image, monkeypatch):
+    asked = _answer(apple_container, monkeypatch, answer=False)
+
+    supported, message = apple_container._check_container_support()
+    apple_container._check_container_support()
+
+    assert not supported
+    assert len(asked) == 1
+    assert ("build",) not in missing_image.calls
+    assert "container build -t odev-ai-sandbox:latest -f /" in message
+
+
+def test_image_is_not_offered_without_a_terminal(apple_container, missing_image, monkeypatch):
+    asked = _answer(apple_container, monkeypatch, answer=True)
+    monkeypatch.setattr(apple_container.sys.stdin, "isatty", lambda: False)
+
+    supported, _ = apple_container._check_container_support()
+
+    assert not supported
+    assert not asked
+
+
+def test_failed_build_is_not_retried(apple_container, missing_image, monkeypatch):
+    asked = _answer(apple_container, monkeypatch, answer=True)
+    missing_image.build_returncode = 1
+
+    supported, _ = apple_container._check_container_support()
+    apple_container._check_container_support()
+
+    assert not supported
+    assert len(asked) == 1
+
+
+def test_only_working_folders_are_trusted(sandbox, tmp_path):
+    work, ref, other = tmp_path / "work", tmp_path / "ref", tmp_path / "infra"
+    for path in (work, ref, other):
+        path.mkdir()
+    spec = _spec(final_binds=[(work, work, False, True), (ref, ref, True, True), (other, other, True, False)])
+
+    assert sandbox._trusted_dirs(spec, tmp_path / "home") == [str(work), str(ref)]
+
+
+def test_trust_skips_home_through_a_symlink(sandbox, tmp_path):
+    home = tmp_path / "home"
+    home.mkdir()
+    link = tmp_path / "link"
+    link.symlink_to(home)
+    spec = _spec(final_binds=[(link, link, False, True)])
+
+    assert sandbox._trusted_dirs(spec, home.resolve()) == []
+
+
+def test_odoo_filestore_is_mounted_read_write_under_root(sandbox, tmp_path):
+    home = tmp_path / "home"
+    filestore = home / ".local" / "share" / "Odoo"
+    filestore.mkdir(parents=True)
+    for name in ("t", "p"):
+        (tmp_path / name).mkdir()
+    spec = _spec(sandbox_tmp=tmp_path / "t", playground=tmp_path / "p", odoo_filestore=filestore)
+
+    args = sandbox._collect_volume_args(spec, home.resolve())
+
+    assert f"{filestore.resolve()}:/root/.local/share/Odoo" in args
+
+
+def test_missing_odoo_filestore_is_not_mounted(sandbox, tmp_path):
+    for name in ("t", "p"):
+        (tmp_path / name).mkdir()
+    spec = _spec(sandbox_tmp=tmp_path / "t", playground=tmp_path / "p", odoo_filestore=tmp_path / "absent")
+
+    args = sandbox._collect_volume_args(spec, tmp_path / "home")
+
+    assert not any("absent" in arg for arg in args)
+
+
+def test_agent_is_told_its_home_is_temporary(sandbox):
+    assert sandbox.home_is_temporary is True

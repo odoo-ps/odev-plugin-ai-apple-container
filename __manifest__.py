@@ -1,4 +1,4 @@
-"""Plugin description."""
+"""Run `odev ai` agents inside Apple `container` Linux microVMs on macOS."""
 
 # --- Version information ------------------------------------------------------
 #
@@ -22,7 +22,7 @@
 # or merged change.
 # ------------------------------------------------------------------------------
 
-__version__ = "1.0.1"
+__version__ = "1.0.0"
 
 # --- Dependencies -------------------------------------------------------------
 # List other odev plugins from which this current plugin depends.
@@ -35,4 +35,4 @@ __version__ = "1.0.1"
 # All plugins depend from odev core by default.
 # ------------------------------------------------------------------------------
 
-depends = []
+depends = ["odoo-odev/odev-plugin-ai"]
