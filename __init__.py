@@ -24,9 +24,15 @@ BACKENDS = ("auto", "apple-container", "seatbelt")
 
 
 def _install() -> None:
-    from odev.common.logging import logging  # noqa: PLC0415 - only importable once odev is loaded
+    try:
+        from odev.common.logging import logging  # noqa: PLC0415 - only importable once odev is loaded
 
-    from odev.plugins.odev_plugin_ai.common import sandbox as ai_sandbox  # noqa: PLC0415 - registered by the plugin loader
+        from odev.plugins.odev_plugin_ai.common import sandbox as ai_sandbox  # noqa: PLC0415 - registered by the plugin loader
+    except ImportError:
+        # odev is not installed: this file is being imported outside of it, as pytest does when it
+        # collects tests/ - this plugin's own __init__.py makes the whole repository look like a
+        # package to pytest, which is loaded before the test modules are reached. Nothing to wrap.
+        return
 
     logger = logging.getLogger(__name__)
     original_get_sandbox_class = ai_sandbox.get_sandbox_class

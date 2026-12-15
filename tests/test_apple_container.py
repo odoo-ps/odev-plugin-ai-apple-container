@@ -1,8 +1,10 @@
 import os
+import shutil
 import socket
 import socketserver
 import stat
 import subprocess
+import tempfile
 import threading
 import types
 from pathlib import Path
@@ -102,9 +104,12 @@ def test_launcher_is_valid_bash_and_marks_ready_venv(apple_container, sandbox, t
     assert "export A='it'\\''s'" in text
 
 
-def test_bridge_relays_to_unix_socket(apple_container, tmp_path):
-    proxy = tmp_path / "proxy"
-    proxy.mkdir()
+def test_bridge_relays_to_unix_socket(apple_container):
+    # A short-lived directory of our own, not pytest's tmp_path: on macOS, that one nests deep
+    # enough under /private/var/folders/.../pytest-of-<user>/pytest-<n>/<test-id>/ to overflow a
+    # Unix socket path (108 bytes), which production code never hits since PostgresSandbox makes
+    # proxy_dir the same shallow way this does.
+    proxy = Path(tempfile.mkdtemp(prefix="odev-ai-test-pg-"))
     path = proxy / ".s.PGSQL.5432"
 
     class Echo(socketserver.BaseRequestHandler):
@@ -123,6 +128,7 @@ def test_bridge_relays_to_unix_socket(apple_container, tmp_path):
         bridge.stop()
         unix_server.shutdown()
         unix_server.server_close()
+        shutil.rmtree(proxy, ignore_errors=True)
 
 
 def test_bridge_never_falls_back_to_a_wider_address(apple_container, tmp_path):
