@@ -29,6 +29,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import cast
@@ -50,6 +51,15 @@ MEMORY_ENV_VAR = "ODEV_AI_CONTAINER_MEMORY"
 DEFAULT_CPUS = "4"
 DEFAULT_MEMORY = "4g"
 VM_GATEWAY_IP = "192.168.64.1"
+BRIDGE_READY_TIMEOUT = 20.0
+"""How long the host retries binding the VM gateway, and the guest waits for the result.
+
+The gateway address only exists once a container is attached to the network - usually the
+very container this bridge serves - so the first attempts, made while that container is
+still booting, are expected to fail. Both sides share this timeout so neither gives up
+first with a confusing error while the other is still waiting.
+"""
+BRIDGE_RETRY_INTERVAL = 0.2
 CONTAINER_VENVS_ROOT = Path("/opt/odev-venvs")
 CONTAINER_UV_CACHE = Path("/root/.cache/uv")
 LAST_PY310_ODOO_MAJOR = 16
@@ -277,6 +287,49 @@ class _UnixSocketTCPBridge:
         self._server = None
 
 
+def _start_bridge_with_retry(
+    bridge: _UnixSocketTCPBridge,
+    timeout: float = BRIDGE_READY_TIMEOUT,
+    cancelled: threading.Event | None = None,
+) -> tuple[str, int]:
+    """Retry `bridge.start()` until the VM gateway exists, or re-raise once `timeout` is up.
+
+    The very first attempt is expected to fail: nothing has attached to the network yet
+    when this is called, since the container that will is the one still being assembled.
+    Stops early, with the same last error, once `cancelled` is set.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            return bridge.start()
+        except RuntimeError:
+            if time.monotonic() >= deadline or (cancelled is not None and cancelled.is_set()):
+                raise
+            time.sleep(BRIDGE_RETRY_INTERVAL)
+
+
+def _bridge_worker(bridge: _UnixSocketTCPBridge, env_file: Path, cancelled: threading.Event, timeout: float) -> None:
+    """Bind `bridge` in the background and publish its address for the launcher to pick up.
+
+    Runs concurrently with `container run`, which is what brings up the gateway address in
+    the first place (see `_start_bridge_with_retry`). If `cancelled` is set by the time the
+    bridge is up, the run has already ended (likely because the guest gave up waiting
+    first, or was interrupted); stop it instead of publishing an address nothing will read.
+    """
+    try:
+        host, port = _start_bridge_with_retry(bridge, timeout, cancelled)
+    except RuntimeError as e:
+        if not cancelled.is_set():
+            logger.error(f"The sandbox database bridge never came up: {e}")
+        return
+
+    if cancelled.is_set():
+        bridge.stop()
+        return
+
+    env_file.write_text(f"export PGHOST={_shell_quote(host)}\nexport PGPORT={_shell_quote(str(port))}\n")
+
+
 class AppleContainerSandbox(Sandbox):
     """macOS sandbox backend using Apple's `container` CLI (Linux microVMs)."""
 
@@ -444,6 +497,28 @@ class AppleContainerSandbox(Sandbox):
             f.write("\n".join(body_lines) + "\n")
         return env_file
 
+    @staticmethod
+    def _bridge_wait_lines(pg_bridge_env_file: Path) -> list[str]:
+        """Return the launcher lines that wait for and source the deferred database bridge address.
+
+        Kept separate from `_write_launcher` so it can be exercised on its own: the rest of the
+        launcher needs `uv` and `flock`, which a plain test environment does not have.
+        """
+        bridge_env_q = shlex.quote(str(pg_bridge_env_file))
+        attempts = max(1, int(BRIDGE_READY_TIMEOUT / BRIDGE_RETRY_INTERVAL))
+        return [
+            f"for _odev_i in $(seq 1 {attempts}); do",
+            f"    [ -f {bridge_env_q} ] && break",
+            f"    sleep {BRIDGE_RETRY_INTERVAL}",
+            "done",
+            f"if [ -f {bridge_env_q} ]; then",
+            f"    . {bridge_env_q}",
+            "else",
+            '    echo "[odev-sandbox] The database bridge never came up; aborting." >&2',
+            "    exit 1",
+            "fi",
+        ]
+
     def _write_launcher(  # noqa: PLR0913,PLR0917 - every input is a distinct piece of launcher state
         self,
         sandbox_tmp: Path,
@@ -454,6 +529,7 @@ class AppleContainerSandbox(Sandbox):
         python_version: str,
         venv_key: str,
         req_files: list[Path],
+        pg_bridge_env_file: Path | None = None,
     ) -> Path:
         """Write the in-container POSIX entrypoint script with `uv` venv provisioning."""
         launcher = sandbox_tmp / "launcher.sh"
@@ -509,7 +585,12 @@ class AppleContainerSandbox(Sandbox):
             ]
         )
 
-        # 4. Load and unlink secrets before exec
+        # 4. Wait for the host bridge to the ephemeral database: its address is only known once
+        #    this very container has brought up the VM's network interface (see execute()).
+        if pg_bridge_env_file is not None:
+            lines.extend(self._bridge_wait_lines(pg_bridge_env_file))
+
+        # 5. Load and unlink secrets before exec
         if secrets_file is not None:
             quoted_secrets = shlex.quote(str(secrets_file))
             if debug:
@@ -611,6 +692,9 @@ class AppleContainerSandbox(Sandbox):
 
         host_home = Path.home().resolve()
         pg_bridge: _UnixSocketTCPBridge | None = None
+        pg_bridge_env_file: Path | None = None
+        bridge_cancelled = threading.Event()
+        bridge_thread: threading.Thread | None = None
         secrets_file: Path | None = None
         container_name: str | None = None
         interrupted = False
@@ -628,9 +712,11 @@ class AppleContainerSandbox(Sandbox):
             if spec.pg_process is not None:
                 pg_port = int(env.get("PGPORT", "5432"))
                 pg_bridge = _UnixSocketTCPBridge(spec.proxy_dir, pg_port=pg_port)
-                bridge_host, bridge_port = pg_bridge.start()
-                env["PGHOST"] = bridge_host
-                env["PGPORT"] = str(bridge_port)
+                # The VM gateway this must bind only exists once our own container has attached to
+                # the network, so it cannot be started yet: _bridge_worker races it against
+                # `container run` below instead, and the launcher waits for the result (see
+                # _write_launcher). Only PGUSER/PGDATABASE, which do not depend on it, are known now.
+                pg_bridge_env_file = spec.sandbox_tmp / "pg-bridge.env"
                 # `initdb` in PostgresSandbox creates the superuser and default DB
                 # using the macOS host username (`Path.home().name`), not `root`.
                 env.setdefault("PGUSER", spec.db_user or host_home.name)
@@ -653,6 +739,7 @@ class AppleContainerSandbox(Sandbox):
                 python_version,
                 venv_key,
                 req_files,
+                pg_bridge_env_file,
             )
 
             if not self._display_sandbox_warning(
@@ -706,6 +793,14 @@ class AppleContainerSandbox(Sandbox):
 
             from odev.common import bash  # noqa: PLC0415 - deferred, importing it at module level cycles through odev
 
+            if pg_bridge is not None and pg_bridge_env_file is not None:
+                bridge_thread = threading.Thread(
+                    target=_bridge_worker,
+                    args=(pg_bridge, pg_bridge_env_file, bridge_cancelled, BRIDGE_READY_TIMEOUT),
+                    daemon=True,
+                )
+                bridge_thread.start()
+
             returncode = 0
             bash.run(full_cmd)
         except subprocess.CalledProcessError as error:
@@ -718,6 +813,11 @@ class AppleContainerSandbox(Sandbox):
             returncode = 1
             interrupted = True
         finally:
+            # Tell the bridge worker to give up early and join it briefly, so an interrupted or
+            # already-failed run does not sit here for the rest of its (generous) bind timeout.
+            bridge_cancelled.set()
+            if bridge_thread is not None:
+                bridge_thread.join(timeout=1)
             if interrupted and container_name is not None:
                 self._stop_container(container_bin, container_name)
             if pg_bridge is not None:

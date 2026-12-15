@@ -6,10 +6,37 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import types
 from pathlib import Path
 
 import pytest
+
+
+class _CountingBridge:
+    """A fake bridge whose `start()` fails a fixed number of times before succeeding."""
+
+    def __init__(self, fail_times: int, address: tuple[str, int] = ("127.0.0.1", 5555)) -> None:
+        self.fail_times = fail_times
+        self.address = address
+        self.calls = 0
+
+    def start(self) -> tuple[str, int]:
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise RuntimeError(f"attempt {self.calls}: gateway not up yet")
+        return self.address
+
+
+class _NeverBridge:
+    """A fake bridge whose `start()` always fails, recording every attempt."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def start(self) -> tuple[str, int]:
+        self.calls += 1
+        raise RuntimeError("gateway never comes up")
 
 
 SECRETS_MODE = 0o600
@@ -321,3 +348,128 @@ def test_missing_odoo_filestore_is_not_mounted(sandbox, tmp_path):
 
 def test_agent_is_told_its_home_is_temporary(sandbox):
     assert sandbox.home_is_temporary is True
+
+
+# --- the database bridge races `container run` instead of needing the gateway up front ------
+
+
+def test_bridge_retry_succeeds_once_the_gateway_is_up(apple_container, monkeypatch):
+    monkeypatch.setattr(apple_container, "BRIDGE_RETRY_INTERVAL", 0.01)
+    bridge = _CountingBridge(fail_times=3)
+
+    assert apple_container._start_bridge_with_retry(bridge, timeout=5) == bridge.address
+    assert bridge.calls == bridge.fail_times + 1
+
+
+def test_bridge_retry_gives_up_after_the_timeout(apple_container, monkeypatch):
+    monkeypatch.setattr(apple_container, "BRIDGE_RETRY_INTERVAL", 0.01)
+    bridge = _NeverBridge()
+
+    with pytest.raises(RuntimeError, match="gateway never comes up"):
+        apple_container._start_bridge_with_retry(bridge, timeout=0.1)
+    assert bridge.calls > 1  # it did retry, not just fail once
+
+
+def test_bridge_retry_stops_as_soon_as_cancelled(apple_container):
+    bridge = _NeverBridge()
+    cancelled = threading.Event()
+    cancelled.set()
+
+    with pytest.raises(RuntimeError, match="gateway never comes up"):
+        apple_container._start_bridge_with_retry(bridge, timeout=5, cancelled=cancelled)
+    assert bridge.calls == 1  # gave up on the first failure, not after the 5s timeout
+
+
+def test_bridge_worker_publishes_the_address_once_bound(apple_container, tmp_path):
+    bridge = _CountingBridge(fail_times=0)
+    env_file = tmp_path / "pg-bridge.env"
+
+    apple_container._bridge_worker(bridge, env_file, threading.Event(), timeout=1)
+
+    text = env_file.read_text()
+    assert "export PGHOST='127.0.0.1'" in text
+    assert "export PGPORT='5555'" in text
+
+
+def test_bridge_worker_stops_the_bridge_instead_of_publishing_when_cancelled(apple_container, tmp_path):
+    bridge = _CountingBridge(fail_times=0)
+    stopped = []
+    bridge.stop = lambda: stopped.append(True)
+    env_file = tmp_path / "pg-bridge.env"
+    cancelled = threading.Event()
+    cancelled.set()
+
+    apple_container._bridge_worker(bridge, env_file, cancelled, timeout=1)
+
+    assert not env_file.exists()
+    assert stopped == [True]
+
+
+def test_bridge_worker_logs_once_the_gateway_never_comes_up(apple_container, tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(apple_container, "BRIDGE_RETRY_INTERVAL", 0.01)
+    env_file = tmp_path / "pg-bridge.env"
+
+    with caplog.at_level("ERROR"):
+        apple_container._bridge_worker(_NeverBridge(), env_file, threading.Event(), timeout=0.05)
+
+    assert not env_file.exists()
+    assert "never came up" in caplog.text
+
+
+# --- the launcher waits for that same bridge address instead of needing it up front ---------
+
+
+def test_bridge_wait_lines_source_the_file_once_it_appears(apple_container, sandbox, tmp_path, monkeypatch):
+    monkeypatch.setattr(apple_container, "BRIDGE_READY_TIMEOUT", 2)
+    monkeypatch.setattr(apple_container, "BRIDGE_RETRY_INTERVAL", 0.05)
+    env_file = tmp_path / "pg-bridge.env"
+    script = tmp_path / "wait.sh"
+    script.write_text(
+        "#!/bin/bash\nset -e\n"
+        + "\n".join(sandbox._bridge_wait_lines(env_file))
+        + '\nprintf "%s:%s" "$PGHOST" "$PGPORT"\n'
+    )
+    script.chmod(0o700)
+
+    def write_later():
+        time.sleep(0.2)
+        env_file.write_text("export PGHOST='10.0.0.9'\nexport PGPORT='4321'\n")
+
+    threading.Thread(target=write_later, daemon=True).start()
+    result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=10, check=False)
+
+    assert result.returncode == 0
+    assert result.stdout == "10.0.0.9:4321"
+
+
+def test_bridge_wait_lines_abort_clearly_if_the_file_never_appears(apple_container, sandbox, tmp_path, monkeypatch):
+    monkeypatch.setattr(apple_container, "BRIDGE_READY_TIMEOUT", 0.1)
+    monkeypatch.setattr(apple_container, "BRIDGE_RETRY_INTERVAL", 0.02)
+    env_file = tmp_path / "pg-bridge.env"  # never written
+    script = tmp_path / "wait.sh"
+    script.write_text("#!/bin/bash\nset -e\n" + "\n".join(sandbox._bridge_wait_lines(env_file)) + "\n")
+    script.chmod(0o700)
+
+    result = subprocess.run(["bash", str(script)], capture_output=True, text=True, timeout=10, check=False)
+
+    assert result.returncode != 0
+    assert "database bridge never came up" in result.stderr
+
+
+def test_launcher_sources_the_bridge_file_before_exec(sandbox, tmp_path):
+    env_file = tmp_path / "pg-bridge.env"
+    launcher = sandbox._write_launcher(tmp_path, None, [], {}, str(tmp_path), "3.12", "py3.12-abc", [], env_file)
+    text = launcher.read_text()
+
+    subprocess.run(["bash", "-n", str(launcher)], check=True)
+    assert str(env_file) in text
+    # Sourced late enough to override any earlier, now-stale PGHOST/PGPORT from spec.env.
+    assert text.index(str(env_file)) < text.index('exec "$@"')
+
+
+def test_launcher_has_no_bridge_wait_without_ephemeral_postgres(sandbox, tmp_path):
+    launcher = sandbox._write_launcher(tmp_path, None, [], {}, str(tmp_path), "3.12", "py3.12-abc", [])
+    text = launcher.read_text()
+
+    assert "pg-bridge.env" not in text
+    assert "database bridge never came up" not in text
